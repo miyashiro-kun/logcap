@@ -3,7 +3,9 @@ from tkinter import filedialog, messagebox
 import subprocess
 import threading
 import os
+import re
 import sys
+import time
 import shutil
 from datetime import datetime
 
@@ -59,6 +61,13 @@ class ADBLogCaptureApp:
         self.capture_xlog = tk.BooleanVar(value=True)
         self.capture_logcat = tk.BooleanVar(value=True)
 
+        self.capture_diag = tk.BooleanVar(value=True)
+        self.package_name = tk.StringVar(value="com.ian.touchtrail")
+        self.settings_filter = tk.StringVar(value="aod|doze|pearl")
+        self.diag_thread = None
+        self.diag_stop = threading.Event()
+        self.diag_options = None  # (package, regex) of the running session
+
         self.run_directory = None
 
         self.setup_ui()
@@ -102,8 +111,17 @@ class ADBLogCaptureApp:
 
         body = card("Logs to capture")
         for name, var in (("dmesg", self.capture_dmesg), ("xlog", self.capture_xlog),
-                          ("logcat", self.capture_logcat)):
+                          ("logcat", self.capture_logcat),
+                          ("diagnostik", self.capture_diag)):
             md3.Chip(body, name, var).pack(side="left", padx=(0, 8))
+
+        body = card("Diagnostik")
+        for text, var in (("Package (exit-info)", self.package_name),
+                          ("Filter settings secure (regex)", self.settings_filter)):
+            label(body, text).pack(fill="x")
+            tk.Entry(body, textvariable=var, relief="flat", bd=6, font=(md3.FONT, 10),
+                     bg=md3.SURFACE, fg=md3.ON_SURFACE,
+                     insertbackground=md3.PRIMARY).pack(fill="x", pady=(0, 6))
 
         buttons = tk.Frame(main, bg=md3.SURFACE)
         buttons.pack(fill="x", pady=(4, 12))
@@ -119,6 +137,7 @@ class ADBLogCaptureApp:
     def on_close(self):
         """Stop running captures before closing."""
         self.stop_requested = True
+        self.diag_stop.set()
         for proc in [self.dmesg_proc, self.xlog_proc, self.logcat_proc]:
             if proc and proc.poll() is None:
                 proc.terminate()
@@ -139,7 +158,8 @@ class ADBLogCaptureApp:
         self.stop_requested = False
 
         # Check if at least one log is selected
-        if not (self.capture_dmesg.get() or self.capture_xlog.get() or self.capture_logcat.get()):
+        if not (self.capture_dmesg.get() or self.capture_xlog.get() or self.capture_logcat.get()
+                or self.capture_diag.get()):
             messagebox.showwarning("No Logs Selected", "Please select at least one log type to capture.")
             return
 
@@ -147,6 +167,19 @@ class ADBLogCaptureApp:
         if not os.path.isdir(self.output_dir.get()):
             messagebox.showerror("Error", "The selected output directory does not exist.")
             return
+
+        self.diag_options = None
+        if self.capture_diag.get():
+            package = self.package_name.get().strip()
+            if not re.fullmatch(r"[A-Za-z0-9_.]+", package):
+                messagebox.showerror("Error", "Isi nama package, misalnya com.ian.touchtrail.")
+                return
+            try:
+                pattern = re.compile(self.settings_filter.get().strip(), re.IGNORECASE)
+            except re.error as e:
+                messagebox.showerror("Error", f"Regex filter tidak valid: {e}")
+                return
+            self.diag_options = (package, pattern)
 
         self.update_status("Preparing device...")
 
@@ -176,6 +209,9 @@ class ADBLogCaptureApp:
         self.run_adb_command("wait-for-device")
         self.run_adb_command("remount")
         self.run_adb_command("shell mount -t debugfs none /sys/kernel/debug")
+        if self.diag_options:
+            # "logcat -c" below also clears the crash buffer, so save it first
+            self.save_command("crash_before.txt", ["logcat", "-b", "crash", "-d"])
         self.run_adb_command("logcat -c")
         self.run_adb_command("logcat -G 256M")
 
@@ -201,6 +237,12 @@ class ADBLogCaptureApp:
             self.logcat_thread = threading.Thread(target=self.capture_output, args=([ADB, "logcat"], logcat_path, "logcat_proc"))
             self.logcat_thread.start()
 
+        if self.diag_options:
+            self.save_settings("start")
+            self.diag_stop.clear()
+            self.diag_thread = threading.Thread(target=self.poll_wakefulness)
+            self.diag_thread.start()
+
         self.update_status(f"Logging started. Logs are being saved to: {self.run_directory}")
 
     def stop_logging(self):
@@ -218,6 +260,15 @@ class ADBLogCaptureApp:
         if self.xlog_thread: self.xlog_thread.join(timeout=2)
         if self.logcat_thread: self.logcat_thread.join(timeout=2)
 
+        if self.diag_options:
+            self.update_status("Menyimpan diagnostik...")
+            self.diag_stop.set()
+            self.diag_thread.join()
+            package = self.diag_options[0]
+            self.save_settings("stop")
+            self.save_command("exit_info.txt", ["shell", "dumpsys", "activity", "exit-info", package])
+            self.save_command("crash.txt", ["logcat", "-b", "crash", "-d"])
+
         # Restore button states
         self.start_button.config(state=tk.NORMAL)
         self.stop_button.config(state=tk.DISABLED)
@@ -226,6 +277,60 @@ class ADBLogCaptureApp:
         # Open the folder where logs were stored
         if self.run_directory and os.path.isdir(self.run_directory):
             os.startfile(self.run_directory)  # Windows-specific
+
+    def adb_text(self, args):
+        """Run adb and return its output (or the error message) as text."""
+        try:
+            p = subprocess.run([ADB] + args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               encoding="utf-8", errors="replace", timeout=30,
+                               stdin=subprocess.DEVNULL, creationflags=NO_WINDOW)
+        except subprocess.TimeoutExpired:
+            return "adb command timed out\n"
+        return p.stdout
+
+    def save_command(self, name, args):
+        with open(os.path.join(self.run_directory, name), "w", encoding="utf-8") as f:
+            f.write(self.adb_text(args))
+
+    def save_settings(self, moment):
+        """Append the filtered "settings list secure" output."""
+        pattern = self.diag_options[1]
+        lines = self.adb_text(["shell", "settings", "list", "secure"]).splitlines()
+        found = [line for line in lines if pattern.search(line) or line.startswith(("adb:", "error:"))]
+        mode = "w" if moment == "start" else "a"
+        with open(os.path.join(self.run_directory, "settings_secure.txt"), mode, encoding="utf-8") as f:
+            f.write(f"== {moment} {datetime.now():%m-%d %H:%M:%S}\n")
+            f.write("\n".join(found or ["(tidak ada yang cocok)"]) + "\n")
+
+    def save_aod_check(self, wakefulness):
+        """Append what is on screen and which AOD processes run to aod_cek.txt."""
+        processes = [line for line in self.adb_text(["shell", "ps", "-A"]).splitlines()
+                     if re.search("aod|pearl|doze", line, re.IGNORECASE)]
+        parts = (("window windows", self.adb_text(["shell", "dumpsys", "window", "windows"])),
+                 ("SurfaceFlinger --list", self.adb_text(["shell", "dumpsys", "SurfaceFlinger", "--list"])),
+                 ("proses aod|pearl|doze", "\n".join(processes) or "(tidak ada)"))
+        with open(os.path.join(self.run_directory, "aod_cek.txt"), "a", encoding="utf-8") as f:
+            f.write(f"===== {datetime.now():%m-%d %H:%M:%S} {wakefulness}\n")
+            for title, text in parts:
+                f.write(f"--- {title}\n{text.rstrip()}\n")
+
+    def poll_wakefulness(self):
+        """Record mWakefulness every 2 seconds until stopped."""
+        path = os.path.join(self.run_directory, "wakefulness.txt")
+        last_value, last_check = None, 0.0
+        with open(path, "w", encoding="utf-8") as f:
+            while True:
+                out = self.adb_text(["shell", "dumpsys", "power"])
+                found = [line.strip() for line in out.splitlines() if "mWakefulness=" in line]
+                value = " ".join(found) or out.strip()[:200]
+                f.write(f"{datetime.now():%m-%d %H:%M:%S} {value}\n")
+                f.flush()
+                # Snapshot on every change, and every 10 s while the screen is not Awake
+                if value != last_value or ("Awake" not in value and time.monotonic() - last_check >= 10):
+                    self.save_aod_check(value)
+                    last_value, last_check = value, time.monotonic()
+                if self.diag_stop.wait(2):
+                    break
 
     def capture_output(self, cmd, filename, proc_attr):
         """Write a command's raw output straight into a file until terminated."""
