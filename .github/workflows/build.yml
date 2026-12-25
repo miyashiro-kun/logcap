@@ -20,7 +20,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install PyInstaller
-        run: pip install pyinstaller==6.11.1
+        run: pip install pyinstaller==6.11.1 pillow==11.0.0
 
       - name: Download Android platform-tools
         run: |
