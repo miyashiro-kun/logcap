@@ -1,11 +1,13 @@
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import filedialog, messagebox
 import subprocess
 import threading
 import os
 import sys
 import shutil
 from datetime import datetime
+
+import md3
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 ADB = "adb"
@@ -59,93 +61,68 @@ class ADBLogCaptureApp:
 
         self.run_directory = None
 
-        self.setup_menu()
         self.setup_ui()
-
-    def setup_menu(self):
-        """Create a top-level menu with an About option."""
-        menubar = tk.Menu(self.master)
-        helpmenu = tk.Menu(menubar, tearoff=0)
-        helpmenu.add_command(label="About", command=self.show_about)
-        menubar.add_cascade(label="Help", menu=helpmenu)
-        self.master.config(menu=menubar)
+        self.master.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def setup_ui(self):
-        """Set up the main user interface using a grid layout."""
-        # Use a uniform font for better aesthetics
-        default_font = ("Segoe UI", 10)
+        """Build the Material Design 3 interface."""
+        self.master.configure(bg=md3.SURFACE)
+        main = tk.Frame(self.master, bg=md3.SURFACE, padx=24, pady=20)
+        main.pack(fill="both", expand=True)
 
-        self.master.option_add("*Font", default_font)
-        self.master.option_add("*Button.Padding", 5)
-        self.master.option_add("*Label.Padding", 5)
-        
-        # Main frame (holds everything)
-        main_frame = ttk.Frame(self.master, padding="20 20 20 20")
-        main_frame.grid(row=0, column=0, sticky="nsew")
+        def label(parent, text="", size=10, color=md3.ON_SURFACE_VARIANT, bold=False, **kw):
+            return tk.Label(parent, text=text, bg=parent["bg"], fg=color, anchor="w", justify="left",
+                            font=(md3.FONT, size, "bold" if bold else "normal"), **kw)
 
-        # Configure row/column stretching
-        self.master.rowconfigure(0, weight=1)
-        self.master.columnconfigure(0, weight=1)
-        main_frame.rowconfigure(7, weight=1)
+        def card(title):
+            c = md3.Card(main)
+            c.pack(fill="x", pady=(0, 12))
+            label(c.body, title, 11, md3.ON_SURFACE, True).pack(fill="x", pady=(0, 8))
+            return c.body
 
-        # Title
-        title_label = ttk.Label(main_frame, text="ADB Log Capture Tool", font=('Segoe UI', 16, 'bold'))
-        title_label.grid(row=0, column=0, columnspan=2, pady=(0, 20), sticky="w")
+        header = tk.Frame(main, bg=md3.SURFACE)
+        header.pack(fill="x", pady=(0, 4))
+        label(header, "ADB Log Capture", 20, md3.ON_SURFACE).pack(side="left")
+        md3.Button(header, "About", self.show_about, "outlined").pack(side="right")
+        label(main, "Connect one device with USB debugging enabled.").pack(fill="x", pady=(0, 16))
 
-        # Instructions
-        instruction_text = ("Use this tool to capture dmesg, xlog, and logcat logs from an Android device.\n"
-                            "Connect one device with USB debugging enabled.")
-        instruction_label = ttk.Label(main_frame, text=instruction_text)
-        instruction_label.grid(row=1, column=0, columnspan=2, pady=(0, 20), sticky="w")
+        body = card("Output folder")
+        md3.Button(body, "Browse", self.browse_directory, "tonal").pack(side="right", padx=(12, 0))
+        label(body, textvariable=self.output_dir, wraplength=320).pack(side="left", fill="x", expand=True)
 
-        # Output directory
-        dir_frame = ttk.Labelframe(main_frame, text="Output Directory")
-        dir_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        dir_frame.columnconfigure(0, weight=1)
+        body = card("Iteration name (optional)")
+        field = tk.Frame(body, bg=md3.OUTLINE, padx=1, pady=1)
+        field.pack(fill="x")
+        entry = tk.Entry(field, textvariable=self.iteration_name, relief="flat", bd=8,
+                         font=(md3.FONT, 11), bg=md3.SURFACE, fg=md3.ON_SURFACE,
+                         insertbackground=md3.PRIMARY)
+        entry.pack(fill="x")
+        entry.bind("<FocusIn>", lambda e: field.config(bg=md3.PRIMARY, padx=2, pady=2))
+        entry.bind("<FocusOut>", lambda e: field.config(bg=md3.OUTLINE, padx=1, pady=1))
 
-        dir_label = ttk.Label(dir_frame, textvariable=self.output_dir)
-        dir_label.grid(row=0, column=0, sticky="ew")
-        browse_button = ttk.Button(dir_frame, text="Browse...", command=self.browse_directory)
-        browse_button.grid(row=0, column=1, padx=5)
+        body = card("Logs to capture")
+        for name, var in (("dmesg", self.capture_dmesg), ("xlog", self.capture_xlog),
+                          ("logcat", self.capture_logcat)):
+            md3.Chip(body, name, var).pack(side="left", padx=(0, 8))
 
-        # Iteration name
-        iteration_frame = ttk.Labelframe(main_frame, text="Iteration Name (optional)")
-        iteration_frame.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        iteration_frame.columnconfigure(0, weight=1)
+        buttons = tk.Frame(main, bg=md3.SURFACE)
+        buttons.pack(fill="x", pady=(4, 12))
+        self.start_button = md3.Button(buttons, "Start logging", self.start_logging)
+        self.start_button.pack(side="left")
+        self.stop_button = md3.Button(buttons, "Stop logging", self.stop_logging, "tonal")
+        self.stop_button.pack(side="left", padx=8)
+        self.stop_button.config(state=tk.DISABLED)
 
-        iteration_entry = ttk.Entry(iteration_frame, textvariable=self.iteration_name, width=40)
-        iteration_entry.grid(row=0, column=0, sticky="ew")
+        self.status_label = label(main, "Status: Not started.", 9, wraplength=470)
+        self.status_label.pack(fill="x")
 
-        # Checkboxes for logs
-        checkbox_frame = ttk.Labelframe(main_frame, text="Select Logs to Capture")
-        checkbox_frame.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(0, 10))
-        
-        dmesg_check = tk.Checkbutton(checkbox_frame, text="dmesg", variable=self.capture_dmesg, onvalue=True, offvalue=False)
-        dmesg_check.grid(row=0, column=0, padx=(10, 10), pady=5)
-
-        xlog_check = tk.Checkbutton(checkbox_frame, text="xlog", variable=self.capture_xlog, onvalue=True, offvalue=False)
-        xlog_check.grid(row=0, column=1, padx=(10, 10), pady=5)
-
-        logcat_check = tk.Checkbutton(checkbox_frame, text="logcat", variable=self.capture_logcat, onvalue=True, offvalue=False)
-        logcat_check.grid(row=0, column=2, padx=(10, 10), pady=5)
-
-        # Start/Stop Buttons
-        button_frame = ttk.Frame(main_frame)
-        button_frame.grid(row=5, column=0, columnspan=2, pady=(10, 20), sticky="ew")
-        start_button = ttk.Button(button_frame, text="Start Logging", command=self.start_logging)
-        start_button.grid(row=0, column=0, padx=10)
-        self.start_button = start_button
-
-        stop_button = ttk.Button(button_frame, text="Stop Logging", command=self.stop_logging, state=tk.DISABLED)
-        stop_button.grid(row=0, column=1, padx=10)
-        self.stop_button = stop_button
-
-        # Status bar
-        self.status_label = ttk.Label(main_frame, text="Status: Not started.", anchor="w", font=("Segoe UI", 9, "italic"))
-        self.status_label.grid(row=6, column=0, columnspan=2, sticky="ew")
-
-        # Add some stretch so the UI doesn't collapse
-        main_frame.rowconfigure(6, weight=1)
+    def on_close(self):
+        """Stop running captures before closing."""
+        self.stop_requested = True
+        for proc in [self.dmesg_proc, self.xlog_proc, self.logcat_proc]:
+            if proc and proc.poll() is None:
+                proc.terminate()
+        self.master.destroy()
 
     def show_about(self):
         """Display the about information."""
@@ -278,12 +255,14 @@ class ADBLogCaptureApp:
 def main():
     global ADB
     ADB = setup_adb()
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
     root = tk.Tk()
-    app = ADBLogCaptureApp(root)
-    # Make the window resize gracefully
-    root.rowconfigure(0, weight=1)
-    root.columnconfigure(0, weight=1)
+    ADBLogCaptureApp(root)
+    root.minsize(round(520 * root.winfo_fpixels("1i") / 96), 0)
     root.mainloop()
+
 
 if __name__ == "__main__":
     main()
