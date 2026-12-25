@@ -1,0 +1,48 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install PyInstaller
+        run: pip install pyinstaller==6.11.1
+
+      - name: Download Android platform-tools
+        run: |
+          Invoke-WebRequest https://dl.google.com/android/repository/platform-tools-latest-windows.zip -OutFile pt.zip
+          Expand-Archive pt.zip -DestinationPath .
+
+      - name: Build EXE
+        run: >
+          pyinstaller --noconfirm --onefile --windowed --name ADBLogCapture
+          --add-data "platform-tools/adb.exe;platform-tools"
+          --add-data "platform-tools/AdbWinApi.dll;platform-tools"
+          --add-data "platform-tools/AdbWinUsbApi.dll;platform-tools"
+          --add-data "platform-tools/NOTICE.txt;platform-tools"
+          adb_log_capture.py
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ADBLogCapture
+          path: dist/ADBLogCapture.exe
+
+      - name: Publish release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist/ADBLogCapture.exe --generate-notes
